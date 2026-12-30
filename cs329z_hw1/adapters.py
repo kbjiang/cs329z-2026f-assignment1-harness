@@ -287,7 +287,36 @@ def run_bm25_build(docs: list[str]) -> Any:
     back to ``run_bm25_search``. The index over the archive must build in
     under 15 seconds.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+
+    from cs329z_hw1.tokenizer import tokenize
+    from collections import defaultdict
+    from collections import Counter
+
+    tok2docid = defaultdict(list)
+    tok2tf = defaultdict(list)
+    doc_lens = {}
+
+    for doc_id, doc in enumerate(docs):
+        tokens = tokenize(doc)
+        if not tokens:
+            continue
+        doc_lens[doc_id] = len(tokens)
+
+        # {'the': 42, 'data': 15, ...}
+        counts = Counter(tokens)
+
+        for token, count in counts.items():
+            tok2docid[token].append(doc_id)
+            tok2tf[token].append(count)
+
+    # return all as the index
+    return {
+        'tok2docid': tok2docid,
+        'tok2tf': tok2tf,
+        'doc_lens': doc_lens,
+        'size': len(docs)
+    }
 
 
 def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
@@ -308,8 +337,36 @@ def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
       query on average over the archive, and 2 ms for a term that occurs in
       3 of 200,000 documents.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
 
+    from cs329z_hw1.tokenizer import tokenize
+    from collections import defaultdict
+    import math
+
+    tok2docid = index['tok2docid']
+    tok2tf = index['tok2tf']
+    doc_lens = index['doc_lens']
+    N = index['size']
+
+    tok_q = set(tokenize(query))
+
+    k1 = 1.5
+    b = 0.75
+    avgdl = sum(doc_lens.values())/N
+    scores = defaultdict(float)
+    for tok in tok_q:
+        doc_ids = tok2docid[tok]
+        tfs = tok2tf[tok]
+        nt = len(doc_ids)
+        idf = math.log((N - nt + 0.5) / (nt + 0.5) + 1)
+        for tf, doc_id in zip(tfs, doc_ids):
+            dl = doc_lens[doc_id]
+            score = idf * tf * (k1 + 1) / (tf + k1*(1 - b + b * dl / avgdl))
+            scores[doc_id] += score
+
+    return list(sorted(scores.items(), key=lambda kv: (-kv[1], kv[0])))[:k]
+
+    
 
 def run_email_qa(
     question: str,
