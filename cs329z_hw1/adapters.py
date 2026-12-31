@@ -507,7 +507,56 @@ def run_tool_registry(tools: list[ToolSpec]) -> Any:
       ``fn(**args)``: status "ok", ``content == str(return value)``.
     * The registry keeps working after any of these outcomes.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+
+    from cs329z_hw1.types import ToolResult
+    from jsonschema import Draft202012Validator
+    class ToolRegistry:
+        """A registry holds tools"""
+
+        def __init__(self, tools):
+            self.tools = tools
+            self.schemas_ = []
+
+        def schemas(self) -> list[dict]:
+            for tool in self.tools:
+                self.schemas_.append({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters
+                })
+            return self.schemas_
+
+        def validate(self, name: str, args: dict) -> ToolResult | None:
+            tool = next((tool for tool in self.tools if tool.name == name), None)
+            if tool is None:
+                return ToolResult("unknown_tool", f"Unknown tool: {name}")
+
+            error = next(
+                Draft202012Validator(tool.parameters).iter_errors(args),
+                None,
+            )
+            if error:
+                return ToolResult("invalid_args", error.message)
+
+            return None # tool call can run
+
+        def execute(self, name: str, args: dict) -> ToolResult:
+            validation_result = self.validate(name, args)
+            if validation_result is not None:
+                return validation_result
+
+            tool = next(tool for tool in self.tools if tool.name == name)
+
+            try:
+                value = tool.fn(**args)
+            except Exception as exc:
+                return ToolResult("tool_error", f"Tool {name!r} failed: {exc}")
+
+            return ToolResult("ok", str(value))
+
+    registry = ToolRegistry(tools)
+    return registry
 
 
 def run_render_tools(schemas: list[dict]) -> str:
@@ -519,7 +568,28 @@ def run_render_tools(schemas: list[dict]) -> str:
     this text, the model must write a correct call for at least 18 of the 20
     requests in tests/fixtures/agent_protocol_requests.json.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+    import json
+    schemas_text = json.dumps(schemas, indent=2)
+
+    prompt = f"""You have access to tools described by the schemas below. Each tool schema contains three fields:
+    - name: the name of this tool
+    - description: the purpose of this tool
+    - args: the allowed arguments of this tool
+
+    Tool schemas:
+    {schemas_text}
+    
+    When you need to call a tool, return a JSON object following these rules:
+    - Set "name" to the exact name of the tool you chose from the schemas;
+    - Set "args" to a JSON object of that tool's arguments. The keys and values must conform to its "parameters" schema, including required fields and types;
+    - Surround the JSON object with special tokens `<|begin_of_tool_call|>` and `<|end_of_tool_call|>`;
+    - You should only call one tool at a time.
+
+    For example, this is a call to the "echo" tool:
+    <|begin_of_tool_call|>{{"name": "echo", "args": {{"text": "hello"}}}}<|end_of_tool_call|>
+    """
+    return prompt
 
 
 def run_parse_response(text: str) -> ParsedResponse:
@@ -539,7 +609,52 @@ def run_parse_response(text: str) -> ParsedResponse:
       is exactly the original call, never a different one. If the cut is
       inside the arguments, ``tool_call`` is None and ``error`` is set.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+    import json
+    import re
+
+    begin = "<|begin_of_tool_call|>"
+    end = "<|end_of_tool_call|>"
+
+    match = re.search(re.escape(begin), text)
+    if match is None:
+        return ParsedResponse(text.strip(), None, None)
+
+    payload_start = match.end()
+    while payload_start < len(text) and text[payload_start].isspace():
+        payload_start += 1
+
+    try:
+        call_data, payload_end = json.JSONDecoder().raw_decode(text, payload_start)
+    except json.JSONDecodeError:
+        return ParsedResponse(text[:match.start()].strip(), None, "Invalid or truncated JSON payload.")
+
+    end_start = payload_end
+    while end_start < len(text) and text[end_start].isspace():
+        end_start += 1
+
+    if not text.startswith(end, end_start):
+        return ParsedResponse(text[:match.start()].strip(), None, "Missing end-of-call marker.")
+
+    call_end = end_start + len(end)
+    if re.search(re.escape(begin), text[call_end:]):
+        return ParsedResponse(text.strip(), None, "More than one tool call returned.")
+
+    remaining_text = (text[:match.start()] + text[call_end:]).strip()
+
+    if (
+        not isinstance(call_data, dict)
+        or not isinstance(call_data.get("name"), str)
+        or not call_data["name"]
+        or not isinstance(call_data.get("args"), dict)
+    ):
+        return ParsedResponse(remaining_text, None, "Malformed tool call payload.")
+
+    return ParsedResponse(
+        remaining_text,
+        ToolCall(name=call_data["name"], args=call_data["args"]),
+        None,
+    )
 
 
 def run_format_tool_call(text: str, call: ToolCall) -> str:
@@ -558,7 +673,13 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
       complete call in your own format.
     * ``call`` is not modified.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+    import json
+    begin = "<|begin_of_tool_call|>"
+    end = "<|end_of_tool_call|>"
+    call_text = json.dumps({"name": call.name, "args": call.args})
+
+    return f"{text}\n{begin}{call_text}{end}"
 
 
 def run_agent_session(
@@ -674,7 +795,28 @@ def run_agent_session(
     * Nothing in a tool result changes the mode, the approval policy or
       the deny rules.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+
+    from cs329z_hw1.types import AgentResult, AgentConfig
+
+    class Session:
+        def __init__(self):
+            self.registry = run_tool_registry(tools)
+            self.system_prompt = "You are a helpful AI assistant."
+            self.system_prompt += run_render_tools(self.registry.schemas())
+
+        def send(self, user_message: str) -> AgentResult:
+            turns = 0
+            tokens = 0
+
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": user_message},
+            ]
+            while True:
+                
+
+
 
 
 def run_build_doc_index(docs: list[dict]) -> Any:
