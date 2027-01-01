@@ -797,26 +797,131 @@ def run_agent_session(
     """
     # raise NotImplementedError
 
-    from cs329z_hw1.types import AgentResult, AgentConfig
+    from cs329z_hw1.types import AgentResult
+    from cs329z_hw1.tokens import count_message_tokens, count_tokens
+    from cs329z_hw1.llm import OutputTruncated
 
     class Session:
-        def __init__(self):
+        def __init__(self, lm, tools, config):
+            self.lm = lm
+            self.config = config
             self.registry = run_tool_registry(tools)
-            self.system_prompt = "You are a helpful AI assistant."
+            self.system_prompt = "You are a helpful AI assistant. "
             self.system_prompt += run_render_tools(self.registry.schemas())
+            self.messages = [{"role": "system", "content": self.system_prompt}]
+            self.transcript = [{"type": "system", "content": self.system_prompt}]
+
+        def set_mode(self, mode: str) -> None:
+            if mode not in ("auto", "confirm"):
+                raise ValueError("mode must be 'auto' or 'confirm'")
+            self.config.mode = mode
 
         def send(self, user_message: str) -> AgentResult:
+            # Budgets and the malformed streak are scoped to this send;
+            # messages and transcript retain the conversation across sends.
             turns = 0
             tokens = 0
 
-            messages = [
-                {"role": "system", "content": self.system_prompt},
-                {"role": "user", "content": user_message},
-            ]
-            while True:
-                
+            self.transcript += [{"type": "user", "content": user_message}]
+            self.messages += [{"role": "user", "content": user_message}]
+
+            def get_stop_status_(turns, tokens):
+                return (
+                    "max_turns" if turns >= self.config.max_turns
+                    else "token_budget" if tokens >= self.config.token_budget
+                    else None
+                )
+
+            # Retry malformed replies, but stop after three consecutive failures.
+            malformed_counts = 0
+            while malformed_counts < 3:
+                # Check budgets before calling the model so this call's reply
+                # can still be handled even if it takes the total over budget.
+                stop_status = get_stop_status_(turns, tokens)
+                if stop_status is not None:
+                    text = (
+                        "Stopped after reaching the maximum number of model calls."
+                        if stop_status == "max_turns"
+                        else "Stopped after reaching the token budget."
+                    )
+                    return AgentResult(text, stop_status, self.transcript.copy())
+
+                # Count the exact input sent on this call; charge it with the
+                # output after the call returns or raises OutputTruncated.
+                call_input_tokens = count_message_tokens(self.messages)
+                try:
+                    reply = self.lm(self.messages)
+                    turns += 1
+                    tokens += call_input_tokens + count_tokens(reply)
+                    self.transcript.append({"type": "assistant", "content": reply})
+                except OutputTruncated as exc:
+                    turns += 1
+                    tokens += call_input_tokens + count_tokens(exc.text)
+                    self.transcript.append({"type": "assistant", "content": exc.text})
+                    error_text = f"Your reply was truncated at max_tokens={exc.max_tokens}. Please retry more concisely."
+                    self.transcript.append({"type": "error", "content": error_text})
+                    self.messages.append({"role": "assistant", "content": exc.text})
+                    self.messages.append({"role": "user", "content": error_text})
+
+                    # Treat truncation as malformed and retry with feedback.
+                    malformed_counts += 1
+
+                    continue
+
+                parsed = run_parse_response(reply)
+
+                if parsed.error:
+                    # Preserve the unparseable reply and send the parser error
+                    # back so the model can correct its format.
+                    error_text = f"Could not parse your response: {parsed.error}. Please try again in the required format."
+                    self.transcript.append({"type": "error", "content": error_text})
+                    self.messages.append({"role": "assistant", "content": reply})
+                    self.messages.append({"role": "user", "content": error_text})
+
+                    malformed_counts += 1
+                    continue
+                elif parsed.tool_call:
+                    # Record and execute the call; registry validation decides
+                    # whether it can run.
+                    tool_result = self.registry.execute(parsed.tool_call.name, parsed.tool_call.args)
+                    self.transcript.append({
+                        "type": "tool_call", "name": parsed.tool_call.name, "args": parsed.tool_call.args
+                    })
+                    self.transcript.append({
+                        "type": "tool_result", "name": parsed.tool_call.name, "status": tool_result.status, "content": tool_result.content
+                    })
+                    if tool_result.status in ("unknown_tool", "invalid_args"):
+                        # Rejected calls are malformed; return the registry's
+                        # error content with guidance for the next attempt.
+                        error_text = f"{tool_result.content}\nPlease correct the tool call and try again."
+                        self.transcript.append({"type": "error", "content": error_text})
+                        self.messages.append({"role": "assistant", "content": reply})
+                        self.messages.append({"role": "user", "content": error_text})
+                        malformed_counts += 1
+                        continue
+                    else:
+                        self.messages.append({"role": "assistant", "content": reply})
+                        tool_result_text = f"The call of tool named {parsed.tool_call.name} with args {parsed.tool_call.args} returned following result: {tool_result.content}"
+                        self.messages.append({"role": "user", "content": tool_result_text})
+                        # Well-formed tool results (including tool errors) do
+                        # not count toward the malformed streak.
+                        malformed_counts = 0
+                else:
+                    # A reply without a tool call is the final answer.
+                    self.messages.append({"role": "assistant", "content": parsed.text})
+                    text = parsed.text.strip() or "The model returned an empty answer."
+                    return AgentResult(text, "done", self.transcript.copy())
+
+            # The loop ends only after three consecutive malformed replies.
+            return AgentResult(
+                "Stopped after three consecutive malformed replies.",
+                "malformed",
+                self.transcript.copy(),
+            )
 
 
+    session = Session(lm, tools, config)
+    return session
 
 
 def run_build_doc_index(docs: list[dict]) -> Any:
