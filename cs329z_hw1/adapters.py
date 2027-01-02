@@ -815,7 +815,8 @@ def run_agent_session(
         * QA uses the auxiliary LM when configured, otherwise the agent LM.
         """
         archive: list[Email] | None = None
-        index: Any | None = None
+        email_index: Any | None = None
+        doc_index: Any | None = None
         aux_lm = config.aux_lm if config.aux_lm is not None else lm
 
         def get_archive() -> list[Email]:
@@ -827,15 +828,15 @@ def run_agent_session(
             return archive
 
         def search_email_records(query: str, k: int = 5) -> list[Email]:
-            nonlocal index
+            nonlocal email_index
             emails = get_archive()
 
-            if index is None:
+            if email_index is None:
                 from cs329z_hw1.data import email_text
 
-                index = run_bm25_build([email_text(email) for email in emails])
+                email_index = run_bm25_build([email_text(email) for email in emails])
 
-            hits = run_bm25_search(index, query, k)
+            hits = run_bm25_search(email_index, query, k)
             return [emails[doc_id] for doc_id, _ in hits]
 
         def search_emails(query: str, k: int = 5) -> str:
@@ -903,7 +904,7 @@ def run_agent_session(
             cardinal_spec("run_terminal", "TBD", run_terminal),
             cardinal_spec("remember", "TBD", remember),
             cardinal_spec("recall", "TBD", recall),
-            cardinal_spec("ask_user", "TBD", ask_user),
+            cardinal_spec("ask_user"I feel like I can reuse , "TBD", ask_user),
         ]
 
 
@@ -1061,7 +1062,38 @@ def run_build_doc_index(docs: list[dict]) -> Any:
     it to both; your ``search_docs`` and ``read_doc`` tools should build it
     the first time a tool needs it and share it.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+
+    from cs329z_hw1.tokenizer import tokenize
+    from collections import defaultdict
+    from collections import Counter
+
+    tok2id = defaultdict(list)
+    tok2tf = defaultdict(list)
+    doc_lens = {}
+
+    for id, doc in enumerate(docs):  # `doc_id` is taken, using `id` instead
+        # `title` is either the `doc_id` or some line in `text`, safe to ignore
+        # TODO: consider `doc_id` (filename) as well
+        tokens = tokenize(doc['text'])
+        if not tokens:
+            continue
+        doc_lens[id] = len(tokens)
+
+        # {'the': 42, 'data': 15, ...}
+        counts = Counter(tokens)
+
+        for token, count in counts.items():
+            tok2id[token].append(id)
+            tok2tf[token].append(count)
+
+    # return all as the index
+    return {
+        'tok2id': tok2id,
+        'tok2tf': tok2tf,
+        'doc_lens': doc_lens,
+        'docs': docs
+    }
 
 
 def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
@@ -1078,7 +1110,58 @@ def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
       document and its snippet contains the word.
     * The same call returns the same results every time.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+    from cs329z_hw1.tokenizer import tokenize
+    from cs329z_hw1.tokens import count_tokens
+    from collections import defaultdict
+    import math
+
+    tok2id = index['tok2id']
+    tok2tf = index['tok2tf']
+    doc_lens = index['doc_lens']
+    docs = index['docs']
+    N = len(docs)
+
+    if not query:
+        return []
+
+    tok_q = set(tokenize(query))
+
+    k1 = 1.5
+    b = 0.75
+    avgdl = sum(doc_lens.values())/N
+    scores = defaultdict(float)
+    for tok in tok_q:
+        ids = tok2id[tok]
+        tfs = tok2tf[tok]
+        nt = len(ids)
+        idf = math.log((N - nt + 0.5) / (nt + 0.5) + 1)
+        for tf, id in zip(tfs, ids):
+            dl = doc_lens[id]
+            score = idf * tf * (k1 + 1) / (tf + k1*(1 - b + b * dl / avgdl))
+            scores[id] += score
+
+    top_k_pairs = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+
+    snippets = []
+    for id, _ in top_k_pairs:
+        snippet = ""
+        max_similarity = 0
+        lines = docs[id]["text"].splitlines()
+        for line in lines:
+            if count_tokens(line) > 150:
+                continue
+            # look for the line with most overlap with the query
+            similarity = len(tok_q.intersection(set(tokenize(line)))) 
+            if similarity > max_similarity:
+                max_similarity = similarity
+                snippet = line.strip()
+        snippets.append(snippet)
+
+    return [
+        {"doc_id": id, "title": docs[id]["title"], "snippet": snippet} 
+        for (id, _), snippet in zip(top_k_pairs, snippets)
+    ]
 
 
 def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
@@ -1097,4 +1180,30 @@ def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
     * An unknown ``doc_id``, or a ``start_line`` outside
       ``1..total_lines``, raises ValueError or LookupError.
     """
-    raise NotImplementedError
+    # raise NotImplementedError
+    from cs329z_hw1.tokens import count_tokens
+
+    try:
+        doc = [doc for doc in index['docs'] if doc["doc_id"] == doc_id][0]
+    except IndexError:
+        raise ValueError(f"Cannot find doc with id {doc_id}.")
+
+    lines = doc['text'].splitlines()
+    total_lines = len(lines)
+    if start_line > total_lines or start_line < 1:
+        raise ValueError(f"Invalid start line.")
+
+    text = ""
+    for i in range(start_line-1, total_lines):
+        if count_tokens(text) + count_tokens(lines[i]) > 1500:
+            i -= 1
+            break
+        text += ("\n" + lines[i])
+
+    return DocWindow(
+        doc_id = doc_id,
+        start_line = start_line,
+        end_line = i + 1,
+        total_lines = total_lines,
+        text = text.strip()
+    )
