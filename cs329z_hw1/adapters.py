@@ -797,9 +797,115 @@ def run_agent_session(
     """
     # raise NotImplementedError
 
+    import json
     from cs329z_hw1.types import AgentResult
     from cs329z_hw1.tokens import count_message_tokens, count_tokens
     from cs329z_hw1.llm import OutputTruncated
+    from cs329z_hw1.cardinal import cardinal_spec
+
+    def _build_cardinal_tools():
+        """Build Cardinal ToolSpecs, sharing lazy state for email tools.
+
+        Design decisions:
+        * The email archive is loaded on the first email-tool call.
+        * The BM25 index is built on the first search and reused afterward.
+        * ``read_email`` shares the archive without building the index.
+        * ``email_qa`` reuses the search helper that returns ``list[Email]``.
+        * Tool wrappers accept schema arguments and format results for the model.
+        * QA uses the auxiliary LM when configured, otherwise the agent LM.
+        """
+        archive: list[Email] | None = None
+        index: Any | None = None
+        aux_lm = config.aux_lm if config.aux_lm is not None else lm
+
+        def get_archive() -> list[Email]:
+            nonlocal archive
+            if archive is None:
+                from cs329z_hw1.data import load_emails
+
+                archive = load_emails()
+            return archive
+
+        def search_email_records(query: str, k: int = 5) -> list[Email]:
+            nonlocal index
+            emails = get_archive()
+
+            if index is None:
+                from cs329z_hw1.data import email_text
+
+                index = run_bm25_build([email_text(email) for email in emails])
+
+            hits = run_bm25_search(index, query, k)
+            return [emails[doc_id] for doc_id, _ in hits]
+
+        def search_emails(query: str, k: int = 5) -> str:
+            results = search_email_records(query, k)
+            if not results:
+                return "No matching emails found."
+            return "\n".join(json.dumps(email) for email in results)
+
+        def read_email(email_id: str) -> str:
+            for email in get_archive():
+                if email["id"] == email_id:
+                    return json.dumps(email)
+            return f"No email found with id {email_id!r}."
+
+        def email_qa(question: str) -> str:
+            result = run_email_qa(question, search_email_records, aux_lm)
+            return json.dumps(result)
+
+        def daily_digest(date: str) -> str:
+            from cs329z_hw1.data import emails_on
+            emails = emails_on(date)
+            return run_daily_digest(emails, aux_lm)
+
+        def search_docs(query: str, k: int = 5) -> str:
+            raise NotImplementedError("search_docs is not implemented yet")
+
+        def read_doc(doc_id: str, start_line: int = 1) -> str:
+            raise NotImplementedError("read_doc is not implemented yet")
+
+        def run_terminal(cmd: str) -> str:
+            raise NotImplementedError("run_terminal is not implemented yet")
+
+        def remember(fact: str) -> str:
+            raise NotImplementedError("remember is not implemented yet")
+
+        def recall(query: str) -> str:
+            raise NotImplementedError("recall is not implemented yet")
+
+        def ask_user(question: str) -> str:
+            raise NotImplementedError("ask_user is not implemented yet")
+
+        return [
+            cardinal_spec(
+                "search_emails",
+                "Search archived emails and return the most relevant matches.",
+                search_emails,
+            ),
+            cardinal_spec(
+                "read_email",
+                "Retrieve one archived email by its email ID.",
+                read_email,
+            ),
+            cardinal_spec(
+                "email_qa",
+                "Answer a question using relevant emails and include supporting email IDs.",
+                email_qa,
+            ),
+            cardinal_spec(
+                "daily_digest",
+                "Build a digest of emails sent on a given date.",
+                daily_digest,
+            ),
+            cardinal_spec("search_docs", "TBD", search_docs),
+            cardinal_spec("read_doc", "TBD", read_doc),
+            cardinal_spec("run_terminal", "TBD", run_terminal),
+            cardinal_spec("remember", "TBD", remember),
+            cardinal_spec("recall", "TBD", recall),
+            cardinal_spec("ask_user", "TBD", ask_user),
+        ]
+
 
     class Session:
         def __init__(self, lm, tools, config):
@@ -810,6 +916,7 @@ def run_agent_session(
             self.system_prompt += run_render_tools(self.registry.schemas())
             self.messages = [{"role": "system", "content": self.system_prompt}]
             self.transcript = [{"type": "system", "content": self.system_prompt}]
+
 
         def set_mode(self, mode: str) -> None:
             if mode not in ("auto", "confirm"):
@@ -825,7 +932,7 @@ def run_agent_session(
             self.transcript += [{"type": "user", "content": user_message}]
             self.messages += [{"role": "user", "content": user_message}]
 
-            def get_stop_status_(turns, tokens):
+            def get_stop_status(turns, tokens):
                 return (
                     "max_turns" if turns >= self.config.max_turns
                     else "token_budget" if tokens >= self.config.token_budget
@@ -837,7 +944,7 @@ def run_agent_session(
             while malformed_counts < 3:
                 # Check budgets before calling the model so this call's reply
                 # can still be handled even if it takes the total over budget.
-                stop_status = get_stop_status_(turns, tokens)
+                stop_status = get_stop_status(turns, tokens)
                 if stop_status is not None:
                     text = (
                         "Stopped after reaching the maximum number of model calls."
@@ -919,6 +1026,26 @@ def run_agent_session(
                 self.transcript.copy(),
             )
 
+
+    if tools is None:
+        tools = _build_cardinal_tools()
+    else:
+        tools = list(tools)
+        if config.user is not None or config.memory_dir is not None:
+            optional_tools = {
+                tool.name: tool for tool in _build_cardinal_tools()
+            }
+            existing_names = {tool.name for tool in tools}
+
+            if config.user is not None and "ask_user" not in existing_names:
+                tools.append(optional_tools["ask_user"])
+                existing_names.add("ask_user")
+
+            if config.memory_dir is not None:
+                for name in ("remember", "recall"):
+                    if name not in existing_names:
+                        tools.append(optional_tools[name])
+                        existing_names.add(name)
 
     session = Session(lm, tools, config)
     return session
